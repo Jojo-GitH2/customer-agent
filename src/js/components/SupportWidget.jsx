@@ -37,6 +37,8 @@ export default function SupportWidget({ session }) {
   const logRef = useRef(null);
   const callActiveRef = useRef(false);
   const inputRef = useRef(null);
+  const ringRef = useRef(null);
+  const micStreamRef = useRef(null);
 
   useEffect(() => {
     callActiveRef.current = callActive;
@@ -46,6 +48,14 @@ export default function SupportWidget({ session }) {
     setTranscript((prev) => [...prev, { role, text }]);
   }, []);
 
+  const releaseMic = useCallback(() => {
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach(track => track.stop());
+      micStreamRef.current = null;
+    }
+  }, []);
+
+
   // Auto-scroll transcript
   useEffect(() => {
     if (logRef.current) {
@@ -53,6 +63,31 @@ export default function SupportWidget({ session }) {
     }
   }, [transcript]);
 
+  // Ringing sound during connecting state
+  useEffect(() => {
+    if (connecting) {
+      const audio = new Audio('/assets/ring.mp3');
+      audio.loop = true;
+      audio.volume = 0.5;
+      audio.play().catch(() => {});
+      ringRef.current = audio;
+    } else {
+      if (ringRef.current) {
+        ringRef.current.pause();
+        ringRef.current.currentTime = 0;
+        ringRef.current = null;
+      }
+    }
+
+    return () => {
+      if (ringRef.current) {
+        ringRef.current.pause();
+        ringRef.current = null;
+      }
+    };
+  }, [connecting]);
+
+  // VAPI event listeners
   // VAPI event listeners
   useEffect(() => {
     const vapi = getVapi();
@@ -70,12 +105,14 @@ export default function SupportWidget({ session }) {
       setConnecting(false);
       setStatus('Disconnected');
       addLog('Session ended.');
+      releaseMic();
     };
 
     const onError = (e) => {
       const errorType = e?.error?.message?.type || e?.error?.error?.type;
       if (errorType === 'ejected' || errorType === 'no-room') {
         console.log('Call room closed (normal).');
+        releaseMic();
         return;
       }
 
@@ -85,9 +122,27 @@ export default function SupportWidget({ session }) {
       setStatus('Error');
       const detail = e?.error?.message?.msg || e?.error?.message || e?.message || JSON.stringify(e);
       addLog(`Error: ${detail}`);
+      releaseMic();
+    };
+
+    const onSpeechStart = () => {
+      // Backup: if agent speaks, call is definitely active
+      if (!callActiveRef.current) {
+        setCallActive(true);
+        setConnecting(false);
+        setStatus('Active');
+        addLog('Session established. Agent listening...');
+      }
     };
 
     const onMessage = (msg) => {
+      // Backup: if any message arrives while still "connecting", force active
+      if (!callActiveRef.current && (msg.type === 'transcript' || msg.type === 'tool-calls')) {
+        setCallActive(true);
+        setConnecting(false);
+        setStatus('Active');
+      }
+
       if (msg.type === 'transcript' && msg.transcriptType === 'final') {
         const role = msg.role === 'user' ? 'user' : 'assistant';
         addLog(msg.transcript, role);
@@ -97,25 +152,49 @@ export default function SupportWidget({ session }) {
     vapi.on('call-start', onCallStart);
     vapi.on('call-end', onCallEnd);
     vapi.on('error', onError);
+    vapi.on('speech-start', onSpeechStart);
     vapi.on('message', onMessage);
 
     return () => {
       vapi.off('call-start', onCallStart);
       vapi.off('call-end', onCallEnd);
       vapi.off('error', onError);
+      vapi.off('speech-start', onSpeechStart);
       vapi.off('message', onMessage);
 
       if (callActiveRef.current) {
         vapi.stop();
       }
+      releaseMic();
     };
-  }, [addLog]);
+  }, [addLog, releaseMic]);
 
+  
   const handleInitiateSession = async () => {
     if (callActive || connecting) return;
 
-    const vapi = getVapi();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { sampleRate: 48000, echoCancellation: true, noiseSuppression: true }
+      });
+      micStreamRef.current = stream;
+    } catch (e) {
+      console.log('Mic pre-check:', e.message);
+    }
 
+    // // Force standard sample rate to avoid Krisp errors
+    // try {
+    //   const stream = await navigator.mediaDevices.getUserMedia({
+    //     audio: { sampleRate: 48000, echoCancellation: true, noiseSuppression: true }
+    //   });
+    //   // Release immediately — just primes the browser to use 48kHz
+    //   stream.getTracks().forEach(track => track.stop());
+    // } catch (e) {
+    //   // Mic permission denied or unavailable — VAPI will handle this
+    //   console.log('Mic pre-check:', e.message);
+    // }
+
+    const vapi = getVapi();
     setConnecting(true);
     setStatus('Connecting...');
     addLog('Initiating secure connection...');
@@ -148,7 +227,14 @@ export default function SupportWidget({ session }) {
     setIsMuted(next);
     addLog(next ? 'Microphone muted.' : 'Microphone unmuted.');
   };
+  // Focus the panel when it opens
+  const panelRef = useRef(null);
 
+  useEffect(() => {
+    if (isOpen && panelRef.current) {
+      panelRef.current.focus();
+    }
+  }, [isOpen]);
   const handleSendText = () => {
     const message = textInput.trim();
     if (!message || !callActive) return;
@@ -186,7 +272,8 @@ export default function SupportWidget({ session }) {
             <span className="text-sm font-medium">Support Agent</span>
             <button
               onClick={() => setIsOpen(false)}
-              className="text-slate-300 hover:text-white text-lg leading-none"
+              aria-label="Close support panel"
+              className="text-slate-300 hover:text-white text-lg leading-none focus:outline-none focus:ring-2 focus:ring-white/50 rounded"
             >
               &times;
             </button>
@@ -199,14 +286,20 @@ export default function SupportWidget({ session }) {
 
           {/* Body */}
           <div className="p-4 flex flex-col h-[380px]">
-            <p className="text-xs text-slate-500 uppercase tracking-wide font-medium mb-2">
+            <p aria-live="assertive"
+              aria-atomic="true"
+              className="text-xs text-slate-500 uppercase tracking-wide font-medium mb-2">
               Status: {status}
             </p>
 
             {/* Audit Log */}
             <div
               ref={logRef}
-              className="flex-1 border border-slate-200 bg-slate-50 p-3 overflow-y-auto text-xs font-mono text-slate-600 mb-3 flex flex-col gap-1"
+              role="log"
+              aria-live="polite"
+              aria-label="Conversation transcript"
+              tabIndex={0}
+              className="flex-1 border border-slate-200 bg-slate-50 p-3 overflow-y-auto text-xs font-mono text-slate-600 mb-3 flex flex-col gap-1 focus:outline-none focus:ring-2 focus:ring-primary/50"
             >
               {transcript.map((entry, i) => {
                 let className, label;
@@ -274,13 +367,15 @@ export default function SupportWidget({ session }) {
                     onClick={handleDisconnect}
                     className="flex-1 bg-red-600 text-white border border-red-600 py-2 text-sm font-medium hover:bg-red-700 transition-colors"
                   >
-                    Force Disconnect
+                    Disconnect
                   </button>
                   <button
                     onClick={handleToggleMute}
-                    className={`px-4 border py-2 text-sm font-medium transition-colors ${isMuted
-                        ? 'bg-slate-200 text-slate-700 border-slate-300'
-                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                    aria-pressed={isMuted}
+                    aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                    className={`px-4 border py-2 text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-primary/50 ${isMuted
+                      ? 'bg-slate-200 text-slate-700 border-slate-300'
+                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
                       }`}
                   >
                     {isMuted ? 'Unmute' : 'Mute Mic'}
@@ -295,8 +390,7 @@ export default function SupportWidget({ session }) {
       {/* Floating Action Button */}
       <button
         onClick={() => setIsOpen((prev) => !prev)}
-        className="h-14 w-14 rounded-full bg-primary text-white shadow-lg flex items-center justify-center hover:bg-slate-800 transition-colors"
-        aria-label="Toggle support agent"
+        className="h-14 w-14 rounded-full bg-primary text-white shadow-lg flex items-center justify-center hover:bg-slate-800 transition-colors focus:outline-none focus:ring-2 focus:ring-primary/50 focus:ring-offset-2" aria-label="Toggle support agent"
       >
         <svg
           xmlns="http://www.w3.org/2000/svg"
